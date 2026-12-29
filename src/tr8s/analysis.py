@@ -22,6 +22,7 @@ Ctrl-C. Neither needs supervision.
 from __future__ import annotations
 
 import json
+import sys
 import time
 from dataclasses import asdict
 from pathlib import Path
@@ -35,6 +36,10 @@ SCRATCH_KIT = 123
 PROBE_INST = "LT"
 PROBE_NOTE = 43
 CHANNEL = 9
+# macOS captures through PortAudio; the TR-8S presents the stereo mix on
+# channels 1-2, which is all the sweep needs. Linux's arecord path records the
+# same two channels.
+CAPTURE_CHANNELS = 2
 
 # donors supply a whole instrument record, because a sample tone needs its
 # sample-parameter bytes (+28..+41) or it plays near-silently
@@ -127,7 +132,7 @@ def catalogue_tones(dev, lo: int = 0, hi: int = 1023, only=None,
         for start in range(0, len(todo), BATCH):
             group = todo[start:start + BATCH]
             dur = int(GAP * len(group) + 6)
-            proc, wav = audio.record_async(dur, tmp)
+            proc, wav = audio.record_async(dur, tmp, channels=CAPTURE_CHANNELS)
             time.sleep(1.5)
             t0 = time.time()
             marks = []
@@ -154,7 +159,21 @@ def catalogue_tones(dev, lo: int = 0, hi: int = 1023, only=None,
             proc.wait()
 
             ch, rate, samples = audio.read_wav(wav)
-            mono = audio.mono(samples, ch, DECIMATE)
+            probe_ch = None
+            if ch > 2:
+                best_e = -1.0
+                for mark in marks:
+                    s0 = int((mark + 1.5 + 0.01) * rate)
+                    c, e = audio.loudest_channel(samples, ch, s0,
+                                                 int(0.9 * rate))
+                    if e > best_e:
+                        best_e, probe_ch = e, c
+                if probe_ch is None:
+                    probe_ch = 0
+                log(f"  capture: {ch} channels, probe on channel {probe_ch + 1}")
+                mono = audio.mono(samples, ch, DECIMATE, channel=probe_ch)
+            else:
+                mono = audio.mono(samples, ch, DECIMATE)
             r = rate / DECIMATE
             for meta, mark in zip(group, marks):
                 s = int((mark + 1.5 + 0.01) * r)

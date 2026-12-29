@@ -1,7 +1,8 @@
 """
-Layer 4 — the chat agent. Turns plain language into tool calls.
+Layer 4, optional — the Claude API backend. DeepSeek is the default
+(`deepseek.py`); this is kept for `TR8S_ASSISTANT=claude`.
 
-Uses the same registry as the CLI and the MCP server, so the three can never
+Uses the same registry as the CLI and the MCP server, so they can never
 disagree about what the machine can do.
 
 Requires the `anthropic` package and credentials (ANTHROPIC_API_KEY, or an
@@ -211,6 +212,43 @@ def _summarise(result) -> str:
     return text if len(text) <= 300 else text[:297] + "..."
 
 
+def execute_tool(name: str, args: dict) -> tuple[str, bool, str]:
+    """
+    Run one registry tool for a model, whichever API it speaks.
+
+    Returns (payload, ok, summary). The payload is what goes back to the model:
+    JSON on success, the error text on failure. The summary is for the UI.
+    Shared so the Anthropic and DeepSeek backends cannot drift apart about what
+    a tool did, or about the changelog entry it writes.
+    """
+    real = _registry_name(name)
+    if real is None:
+        msg = f"unknown tool {name!r}"
+        return msg, False, msg
+    try:
+        out = call(real, args or {})
+        try:
+            from .changelog import CHANGELOG
+            spec = REGISTRY.get(real)
+            if spec and spec.get("mutates_device"):
+                _args = args or {}
+                CHANGELOG.add(
+                    "ai", real.split(".")[-1].replace("_", " "),
+                    instrument=_args.get("instrument")
+                        or _args.get("assign_to"),
+                    detail=str(_args.get("tone")
+                        or _args.get("description")
+                        or _args.get("note") or ""))
+        except Exception:
+            pass
+        return json.dumps(out, default=str), True, _summarise(out)
+    except ToolError as e:
+        return str(e), False, str(e)
+    except Exception as e:
+        msg = f"{type(e).__name__}: {e}"
+        return msg, False, msg
+
+
 class Chat:
     """One conversation. Holds history so follow-ups work."""
 
@@ -274,36 +312,10 @@ class Chat:
             for block in response.content:
                 if block.type != "tool_use":
                     continue
-                real = _registry_name(block.name)
                 fire({"type": "tool", "name": block.name, "input": block.input})
-                if real is None:
-                    payload, ok = f"unknown tool {block.name!r}", False
-                else:
-                    try:
-                        out = call(real, block.input or {})
-                        try:
-                            from .changelog import CHANGELOG
-                            from .tools import REGISTRY
-                            spec = REGISTRY.get(real)
-                            if spec and spec.get("mutates_device"):
-                                _args = block.input or {}
-                                CHANGELOG.add(
-                                    "ai", real.split(".")[-1].replace("_", " "),
-                                    instrument=_args.get("instrument")
-                                        or _args.get("assign_to"),
-                                    detail=str(_args.get("tone")
-                                        or _args.get("description")
-                                        or _args.get("note") or ""))
-                        except Exception:
-                            pass
-                        payload, ok = json.dumps(out, default=str), True
-                    except ToolError as e:
-                        payload, ok = str(e), False
-                    except Exception as e:
-                        payload, ok = f"{type(e).__name__}: {e}", False
+                payload, ok, summary = execute_tool(block.name, block.input)
                 fire({"type": "result", "name": block.name, "ok": ok,
-                      "summary": _summarise(payload if not ok else json.loads(payload))
-                      if ok else payload})
+                      "summary": summary})
                 results.append({
                     "type": "tool_result",
                     "tool_use_id": block.id,

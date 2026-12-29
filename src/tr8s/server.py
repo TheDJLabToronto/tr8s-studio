@@ -21,6 +21,7 @@ Routes
 from __future__ import annotations
 
 import json
+import os
 import re
 import queue
 import threading
@@ -91,6 +92,10 @@ class Studio:
         self.chat_error = None
         self.chat_backend = None
         self._login = None
+        # A conversation is stateful: one turn appends an assistant tool_calls
+        # message and then its tool results. Two overlapping turns interleave
+        # those and the next API call is rejected for a missing tool result.
+        self._chat_lock = threading.Lock()
         self.connected = False
         self.info = {}
         self.slot = None
@@ -158,6 +163,10 @@ class Studio:
         # The machine holds edits the studio has only heard, not read. A
         # studio write now would push stale bytes over them.
         self._panel_dirty = False
+        # Firmware 3.0 sends panel edits as SysEx DT1 on TR-8S CTRL, not CC.
+        # Coalesce the burst, then re-read the kit so the panel follows.
+        self._panel_edit_at = 0.0
+        self._panel_refresh_queued = False
         # Recognition and ear-focus are pure Python over hundreds of sets.
         # Run on the MIDI thread they stalled the reader for ~200ms at a
         # time: clocks queued up and arrived bunched, and the tempo readout
@@ -166,6 +175,11 @@ class Studio:
         self._listener = None
         self._listen_jobs: list = []
         self._last_ear_check = 0.0
+        # Guaranteed fallback for panel mirroring: while the machine is
+        # stopped, re-read its kit twice a second. Bulk reads are fast then,
+        # and it works whether the edit arrives as CC or SysEx.
+        self._kit_poll_stop = threading.Event()
+        self._kit_poll_thread = None
 
     # ------------------------------------------------------------- device
 
@@ -183,10 +197,15 @@ class Studio:
 
             dev.transport.on_realtime = realtime
             dev.transport.on_channel = channel
+            dev.transport.on_sysex = self._on_sysex
             dev.playing = lambda: self.monitor.snapshot(light=True).get("playing")
             self._watch_writes(dev)
             self.info = dev.info()
             self.connected = True
+            if self._kit_poll_thread is None:
+                self._kit_poll_thread = threading.Thread(
+                    target=self._poll_kit, daemon=True, name="tr8s-kit-poll")
+                self._kit_poll_thread.start()
         except Exception as e:
             self.connected = False
             self.info = {"error": str(e)}
@@ -942,6 +961,80 @@ class Studio:
         if changes:
             self.hub.publish({"type": "control", "changes": changes})
 
+    def _on_sysex(self, msg: bytes):
+        """Panel edits arrive as DT1 SysEx on the editor port, not CC.
+
+        Layout: F0 41 <dev> 00 00 00 45 12 10 14 ... F7 -- the command is
+        byte 7 and the edit-space address starts at byte 8.
+        """
+        if (len(msg) < 12 or msg[:2] != b"\xf0\x41" or msg[7] != 0x12
+                or msg[8:10] != b"\x10\x14"):
+            return
+        self._panel_dirty = True
+        self._panel_edit_at = time.monotonic()
+        if not self._panel_refresh_queued:
+            self._panel_refresh_queued = True
+            self._defer(self._refresh_panel)
+
+    def _refresh_panel(self):
+        """Let the edit burst finish, then re-read the kit for the UI."""
+        started = time.monotonic()
+        try:
+            while (time.monotonic() - self._panel_edit_at < 0.30
+                   and time.monotonic() - started < 1.5):
+                time.sleep(0.05)
+            if self.monitor.snapshot(light=True).get("playing"):
+                return                  # bulk reads hang during playback
+            with self._lock:
+                kit, pat = self.kit, self.pattern
+            slot = kit.get("_slot") if kit else None
+            if slot is None and pat:
+                slot = pat.get("kit")
+            if slot is None or pat is None:
+                return
+            fresh = tool_call("kit.get", {"slot": int(slot)})
+            fresh["_slot"] = int(slot)
+            with self._lock:
+                self.kit = fresh
+            self.hub.publish({"type": "pattern", "pattern": pat, "kit": fresh})
+        except Exception:
+            pass
+        finally:
+            self._panel_refresh_queued = False
+            if time.monotonic() - self._panel_edit_at < 0.30:
+                self._panel_refresh_queued = True
+                self._defer(self._refresh_panel)
+
+    def _poll_kit(self):
+        """Mirror panel edits even if no CC/SysEx edit reaches us.
+
+        The TR-8S blocks bulk reads while its sequencer runs, so this only
+        polls when it is stopped. That is exactly when people edit a kit.
+        """
+        while not self._kit_poll_stop.wait(0.6):
+            if not self.connected:
+                continue
+            try:
+                if self.monitor.snapshot(light=True).get("playing"):
+                    continue
+                with self._lock:
+                    kit, pat = self.kit, self.pattern
+                slot = kit.get("_slot") if kit else None
+                if slot is None and pat:
+                    slot = pat.get("kit")
+                if slot is None or pat is None:
+                    continue
+                fresh = tool_call("kit.get", {"slot": int(slot)})
+                fresh["_slot"] = int(slot)
+                if fresh == kit:
+                    continue
+                with self._lock:
+                    self.kit = fresh
+                self.hub.publish({"type": "pattern", "pattern": pat,
+                                  "kit": fresh})
+            except Exception:
+                pass
+
     def _on_transport(self, snap: dict):
         self._last_step = snap.get("step")
         moved = snap.get("controls") or {}
@@ -1540,14 +1633,30 @@ class Studio:
 
     def init_chat(self):
         """
-        Pick the assistant backend. Claude Code (the user's own sign-in, a
-        Pro/Max subscription) is preferred; the plain API with a key is the
-        fallback. Neither being ready is not an error -- the UI shows how to
-        connect one.
+        Pick the assistant backend. This build defaults to DeepSeek; set
+        TR8S_ASSISTANT=claude to use the original Claude backends instead.
+
+        Neither being ready is not an error -- the UI shows how to connect one.
         """
         self.chat = None
         self.chat_error = None
         self.chat_backend = None
+        if (os.environ.get("TR8S_ASSISTANT") or "deepseek").strip().lower() != "claude":
+            self.chat_backend = "deepseek"
+            from . import deepseek as ds
+            ok, why = ds.available()
+            if not ok:
+                self.chat_error = why
+                return
+            try:
+                saved = config.load_settings()
+                self.chat = ds.DeepSeekChat(
+                    model=saved.get("deepseek_model") or ds.DEFAULT_MODEL,
+                    context=self.chat_context)
+            except Exception as e:
+                self.chat_error = str(e)
+            return
+
         sdk_ok, sdk_why = agentmod.sdk_available()
         if sdk_ok:
             self.chat_backend = "claude-code"
@@ -1634,6 +1743,14 @@ class Studio:
         return "\n".join(lines)
 
     def chat_status(self) -> dict:
+        if self.chat_backend == "deepseek":
+            from . import deepseek as ds
+            st = ds.status(self.chat)
+            st.update({"available": self.chat is not None,
+                       "reason": self.chat_error,
+                       "backend": "deepseek",
+                       "busy": bool(getattr(self.chat, "busy", False))})
+            return st
         st = {"available": self.chat is not None,
               "reason": self.chat_error,
               "backend": self.chat_backend,
@@ -1651,25 +1768,26 @@ class Studio:
         return st
 
     def ask(self, message: str) -> dict:
-        if self.chat is None:
-            # maybe the user signed in since start
-            self.init_chat()
-        if self.chat is None:
-            return {"error": self.chat_error or "no assistant is connected"}
-        def emit(ev):
-            # wrapped, not merged: the inner event has a "type" of its own
-            self.hub.publish({"type": "chat", "event": ev})
-        reply = self.chat.send(message, emit=emit)
-        sid = getattr(self.chat, "session_id", None)
-        if sid:
-            config.save_settings({"chat_session": sid})
-        # the model may have changed the pattern; refresh the cached view
-        if self.slot is not None:
-            try:
-                self.select(self.slot)
-            except Exception:
-                pass
-        return {"reply": reply}
+        with self._chat_lock:
+            if self.chat is None:
+                # maybe the user signed in since start
+                self.init_chat()
+            if self.chat is None:
+                return {"error": self.chat_error or "no assistant is connected"}
+            def emit(ev):
+                # wrapped, not merged: the inner event has a "type" of its own
+                self.hub.publish({"type": "chat", "event": ev})
+            reply = self.chat.send(message, emit=emit)
+            sid = getattr(self.chat, "session_id", None)
+            if sid:
+                config.save_settings({"chat_session": sid})
+            # the model may have changed the pattern; refresh the cached view
+            if self.slot is not None:
+                try:
+                    self.select(self.slot)
+                except Exception:
+                    pass
+            return {"reply": reply}
 
     def chat_stop(self) -> dict:
         if self.chat is not None and hasattr(self.chat, "interrupt"):
@@ -1677,16 +1795,18 @@ class Studio:
         return self.chat_status()
 
     def chat_reset(self) -> dict:
-        if self.chat is not None:
-            self.chat.reset()
-        config.save_settings({"chat_session": None})
+        with self._chat_lock:
+            if self.chat is not None:
+                self.chat.reset()
+            config.save_settings({"chat_session": None})
         self.hub.publish({"type": "chat", "event": {"type": "reset"}})
         return self.chat_status()
 
     def chat_model(self, model: str) -> dict:
         if self.chat is not None and hasattr(self.chat, "set_model"):
             self.chat.set_model(model)
-        config.save_settings({"chat_model": model})
+        key = "deepseek_model" if self.chat_backend == "deepseek" else "chat_model"
+        config.save_settings({key: model})
         return self.chat_status()
 
     def login(self, console: bool = False) -> dict:
@@ -2047,6 +2167,17 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(STUDIO.chat_model(str(body.get("model"))))
             if p == "/api/chat/status":
                 return self._json(STUDIO.chat_status())
+            if p == "/api/assistant/deepseek/key":
+                from . import deepseek as ds
+                try:
+                    ds.save_key(body.get("key"))
+                except ValueError as e:
+                    return self._json({"error": str(e)}, 400)
+                STUDIO.init_chat()
+                return self._json(STUDIO.chat_status())
+            if p == "/api/assistant/deepseek/key/test":
+                from . import deepseek as ds
+                return self._json(ds.test_key(body.get("key")))
             if p == "/api/auth/login":
                 return self._json(STUDIO.login(bool(body.get("console"))))
             if p == "/api/auth/cancel":
@@ -2111,49 +2242,60 @@ def main(argv=None):
                     help="run against an in-memory TR-8S, with no hardware")
     args = ap.parse_args(argv)
 
-    if args.offline:
-        from . import demo
-        demo.install()
-        if args.slot is None:
-            args.slot = demo.default_slot()
-        print("device: OFFLINE -- an in-memory TR-8S. Edits go nowhere real.",
-              flush=True)
-
-    ok = STUDIO.connect()
-    # the watchdog exists to re-open a physical port; offline there is none
-    if not args.offline:
-        STUDIO.start_watchdog()
-    STUDIO.start_follower()
-    STUDIO.start_after_stop_reader()
-    STUDIO.start_listener()
-    CHANGELOG.bind(config.data_dir() / "session-changelog.jsonl")
-    if not args.offline:
-        print(f"device: {'connected ' + str(STUDIO.info) if ok else STUDIO.info}",
-              flush=True)
-    if not ok and not args.offline:
-        print("        (watchdog will keep retrying; the UI still loads)",
-              flush=True)
-    STUDIO.init_chat()
-    print(f"chat:   {'ready' if STUDIO.chat else STUDIO.chat_error}", flush=True)
-    # Resume on the slot the machine was last seen on, unless told otherwise.
-    # The machine cannot be asked which pattern it is on, and says nothing
-    # until the dial moves; the last followed slot is the best guess there is.
-    start_slot = args.slot
-    if start_slot is None:
-        start_slot = config.load_settings().get("last_slot")
-    if ok and start_slot is not None:
-        try:
-            from .tools import _slot
-            STUDIO.select(start_slot if isinstance(start_slot, int)
-                          else _slot(start_slot))
-            print(f"pattern: {STUDIO.pattern['name']} "
-                  f"({slot_to_panel(STUDIO.slot)})", flush=True)
-        except Exception as e:
-            print(f"pattern: could not read {start_slot}: {e}", flush=True)
-
     srv = ThreadingHTTPServer((args.host, args.port), Handler)
     srv.daemon_threads = True
     print(f"\n  tr8s studio -> http://{args.host}:{args.port}\n", flush=True)
+
+    def _boot():
+        """Connect and read the machine off the HTTP startup path.
+
+        A bulk read can block for the whole read timeout while the sequencer
+        runs. Doing that before serve_forever() is what made restarts look
+        dead; the UI now loads first and the device catches up behind it.
+        """
+        if args.offline:
+            from . import demo
+            demo.install()
+            if args.slot is None:
+                args.slot = demo.default_slot()
+            print("device: OFFLINE -- an in-memory TR-8S. Edits go nowhere real.",
+                  flush=True)
+        ok = STUDIO.connect()
+        if not args.offline:
+            STUDIO.start_watchdog()
+        STUDIO.start_follower()
+        STUDIO.start_after_stop_reader()
+        STUDIO.start_listener()
+        CHANGELOG.bind(config.data_dir() / "session-changelog.jsonl")
+        if not args.offline:
+            print(f"device: {'connected ' + str(STUDIO.info) if ok else STUDIO.info}",
+                  flush=True)
+        if not ok and not args.offline:
+            print("        (watchdog will keep retrying; the UI still loads)",
+                  flush=True)
+        STUDIO.init_chat()
+        print(f"chat:   {'ready' if STUDIO.chat else STUDIO.chat_error}",
+              flush=True)
+        start_slot = args.slot
+        if start_slot is None:
+            start_slot = config.load_settings().get("last_slot")
+        if ok and start_slot is not None:
+            if STUDIO.monitor.snapshot(light=True).get("playing"):
+                print("pattern: machine is playing; not reading at startup",
+                      flush=True)
+            else:
+                try:
+                    from .tools import _slot
+                    STUDIO.select(start_slot if isinstance(start_slot, int)
+                                  else _slot(start_slot))
+                    print(f"pattern: {STUDIO.pattern['name']} "
+                          f"({slot_to_panel(STUDIO.slot)})", flush=True)
+                except Exception as e:
+                    print(f"pattern: could not read {start_slot}: {e}",
+                          flush=True)
+
+    threading.Thread(target=_boot, daemon=True, name="tr8s-boot").start()
+
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

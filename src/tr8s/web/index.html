@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>TR-8S STUDIO</title>
-<link rel="stylesheet" href="/static/app.css">
+<link rel="stylesheet" href="/static/app.css?v=6">
 </head>
 <body>
 <div class="scanlines" aria-hidden="true"></div>
@@ -310,41 +310,34 @@ machine's sequencer">START/STOP</button>
     <div class="panel-head">
       <h2>PROMPT</h2>
       <button class="ai-chip" id="ai-chip" title="which assistant is connected — click to change"><i>○</i><b>NO ASSISTANT</b></button>
-      <select id="ai-model" title="which Claude model answers" hidden>
-        <option value="opus">OPUS</option>
-        <option value="sonnet">SONNET</option>
-      </select>
+      <select id="ai-model" title="which DeepSeek model answers" hidden></select>
       <button id="ai-new" title="Start a fresh conversation (the assistant forgets this one)" hidden>NEW</button>
       <button id="clear" title="Clear the transcript">CLR</button>
     </div>
 
     <div class="connect" id="connect" hidden>
       <h3>CONNECT AN ASSISTANT</h3>
-      <p class="dim">The studio drives the machine; an assistant talks to you and
-        uses the studio's tools. Pick how it signs in.</p>
+      <p class="dim">The studio drives the machine; DeepSeek talks to you and
+        uses the studio's tools on the machine.</p>
       <div class="providers">
-        <div class="prov" id="prov-claude">
-          <div class="prov-head"><b>Claude</b><span>your Claude subscription (Pro / Max), through Claude Code</span></div>
-          <div class="prov-body" id="claude-body"></div>
-        </div>
-        <div class="prov" id="prov-key">
-          <div class="prov-head"><b>Claude API key</b><span>pay as you go on the Claude Platform</span></div>
-          <div class="prov-body" id="key-body">
+        <div class="prov" id="prov-deepseek">
+          <div class="prov-head"><b>DeepSeek</b><span>pay as you go on the DeepSeek Platform</span></div>
+          <div class="prov-body" id="ds-body">
             <ol class="steps">
-              <li>Open <a href="https://platform.claude.com/settings/keys" target="_blank" rel="noopener">platform.claude.com → API keys</a> and sign in.</li>
-              <li>Create a key. It starts with <code>sk-ant-</code> and is shown once.</li>
+              <li>Open <a href="https://platform.deepseek.com/api_keys" target="_blank" rel="noopener">platform.deepseek.com → API keys</a> and sign in.</li>
+              <li>Create a key. It starts with <code>sk-</code>.</li>
               <li>Paste it here, press TEST, then USE.</li>
             </ol>
             <div class="keyrow">
-              <input id="key-in" type="password" placeholder="sk-ant-…" autocomplete="off" spellcheck="false">
-              <button id="key-test" type="button">TEST</button>
-              <button id="key-save" type="button">USE</button>
+              <input id="ds-key-in" type="password" placeholder="sk-…" autocomplete="off" spellcheck="false">
+              <button id="ds-key-test" type="button">TEST</button>
+              <button id="ds-key-save" type="button">USE</button>
             </div>
-            <div class="dim" id="key-msg"></div>
+            <div class="dim" id="ds-status"></div>
+            <div class="dim" id="ds-key-msg"></div>
           </div>
         </div>
-        <div class="prov off"><div class="prov-head"><b>OpenAI / Codex</b><span>not yet</span></div></div>
-        <div class="prov off"><div class="prov-head"><b>Gemini</b><span>not yet</span></div></div>
+        <div class="prov off"><div class="prov-head"><b>Claude</b><span>optional — run with <code>TR8S_ASSISTANT=claude</code> to use Claude Code or a Claude API key</span></div></div>
         <div class="prov off"><div class="prov-head"><b>Any MCP client</b><span>Claude Desktop, Cursor and friends can drive the machine through <code>tr8s-mcp</code>, with their own sign-in</span></div></div>
       </div>
     </div>
@@ -396,6 +389,6 @@ machine's sequencer">START/STOP</button>
   <span class="dim right" id="hostinfo"></span>
 </footer>
 
-<script src="/static/app.js"></script>
+<script src="/static/app.js?v=6"></script>
 </body>
 </html>

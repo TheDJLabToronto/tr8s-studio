@@ -6,7 +6,7 @@ An open-source studio for the Roland TR-8S drum machine: a web UI that mirrors
 the machine live, a reverse-engineered SysEx layer that reads and writes every
 pattern and kit byte-exact, and an AI assistant that turns "make me a warm
 house track with a real bassline" into a finished, playing pattern in about a
-minute, using your own Claude subscription.
+minute, using your own DeepSeek API key.
 
 > "Make me a house track on 8-02, warm and classic, around 124 BPM, with a
 > real bassline."
@@ -147,38 +147,37 @@ and says what it is replacing.
 
 ## Bring your own assistant
 
-![Connect an assistant: Claude sign-in or an API key](docs/screenshots/01-connect-assistant.jpg)
+![Connect DeepSeek: a key, two models, and a working TEST button](docs/screenshots/08-deepseek.png)
 
-- **Claude, with the subscription you already have.** Sign in once through the
-  browser; the studio shows who is signed in and on which plan. This runs on
-  the Claude Agent SDK, which drives the same `claude` binary you use in the
-  terminal.
-- **Claude with an API key.** Three steps in the UI, a TEST button that makes a
-  real call, then USE.
+- **DeepSeek, with your own API key.** Paste a key in the studio's connect
+  panel. It is kept in the studio's own settings file, mode 600, and never shown
+  back in full. The model defaults to `deepseek-flash`; `deepseek-v4-pro` is a
+  click away. The assistant speaks DeepSeek's OpenAI-compatible API with tool
+  calling, and the same 52 tools the CLI and MCP server expose.
 - **Any MCP client.** Claude Desktop, Cursor and friends can drive the machine
   through `tr8s-mcp` with their own sign-in.
-- OpenAI and Gemini backends are on the list; the tool registry is
-  provider-neutral and contributions here are very welcome.
+- **Claude, optionally.** The original Claude Code (subscription) and Claude API
+  backends are still in the repo; start the studio with
+  `TR8S_ASSISTANT=claude` to use them instead of DeepSeek.
 
-*A note on terms: Anthropic's Agent SDK documentation does not allow
-third-party products to offer claude.ai login without approval. Signing in
-with your own account on your own machine, as this studio does, is personal
-use. Do not redistribute a hosted version of this with subscription login.*
+*The DeepSeek key is personal and stays on your machine. The studio sends it
+only to `api.deepseek.com`.*
 
 ## Quick start
 
 ```bash
 git clone <this repo> && cd tr8s
-python3 -m venv .venv && .venv/bin/pip install -e . claude-agent-sdk anthropic
+python3 -m venv .venv && .venv/bin/pip install -e ".[deepseek,macos]"
 # plug in the TR-8S over USB, then:
 scripts/restart.sh                     # finds the MIDI port, starts the studio
 # open http://127.0.0.1:8733
 ```
 
-For the assistant, either have [Claude Code](https://claude.com/code)
-installed and signed in (`claude auth login`), or paste an API key in the
-studio's connect panel. `scripts/restart.sh --offline` runs the UI without a
-machine.
+For the assistant, paste a [DeepSeek API
+key](https://platform.deepseek.com/api_keys) in the studio's connect panel, or
+set `DEEPSEEK_API_KEY` in the environment. On Linux, drop the `,macos` extra
+(it exists for CoreMIDI on macOS). `scripts/restart.sh --offline` runs the UI
+without a machine; `TR8S_ASSISTANT=claude` uses the original Claude backends.
 
 On the TR-8S, three settings make the studio's life easy: UTILITY → MIDI →
 **Tx Prog Chg ON** (pattern follow), **Tx EditData ON** (knob follow and the
@@ -194,14 +193,17 @@ beat counter), and UTILITY → GENERAL → tempo, shuffle and kit sources set to
   same registry drives the CLI, the studio, the assistant and the MCP server.
 - `src/tr8s/server.py` — the studio: HTTP + SSE, following, live overlay,
   panel-edit detection.
-- `src/tr8s/agent.py` — the assistant on the Claude Agent SDK, tools served
+- `src/tr8s/deepseek.py` — the default assistant: DeepSeek's
+  OpenAI-compatible chat API with tool calling, streaming the same registry.
+- `src/tr8s/agent.py` — the optional Claude Code backend, tools served
   in-process as an MCP server (only this process can hold the MIDI port).
 - `src/tr8s/web/` — vanilla HTML, JS and CSS. No build step.
 - `docs/` — start with [`HANDOFF.md`](docs/HANDOFF.md);
   [`LESSONS.md`](docs/LESSONS.md) is every trap already hit, with the fix.
 
-465 tests run without hardware against a fake transport. Verified against a
-real TR-8S on firmware 2.51.
+523 tests run without hardware against a fake transport (four need the
+measured-tone fixture, which is missing from the upstream repo). Verified
+against a real TR-8S on firmware 3.00.
 
 ## Things the hardware imposes
 

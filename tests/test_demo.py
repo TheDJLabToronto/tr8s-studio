@@ -110,3 +110,16 @@ def test_blobs_are_the_documented_sizes(offline):
 def test_demo_tones_cover_every_track():
     from tr8s.kit import TRACKS
     assert set(demo.DEMO_TONES_BY_TRACK) == set(TRACKS)
+
+
+def test_the_demo_answers_device_info(offline):
+    """
+    `Device.info` asks the transport for `firmware_retry`, not `firmware`.
+    The demo transport lacked it, so `--offline` connected to nothing and the
+    whole UI came up empty. The demo has to implement the surface the layers
+    above actually call.
+    """
+    info = tools.call("device.info", {})
+    assert info["firmware"] == "demo"
+    assert info["port"] == "demo://tr8s"
+

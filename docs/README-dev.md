@@ -302,8 +302,10 @@ background and lets you jump to any of them.
 
 Five themes; the whole palette is CSS custom properties on `:root`.
 
-The chat needs `ANTHROPIC_API_KEY` (or `ant auth login`). Without one the
-machine view still works, and the MCP server needs no key of its own:
+The chat needs a DeepSeek API key: paste it in the studio's connect panel or set
+`DEEPSEEK_API_KEY`. `TR8S_ASSISTANT=claude` switches to the original Claude
+backends (`ANTHROPIC_API_KEY` or `ant auth login`). Without a key the machine
+view still works, and the MCP server needs no key of its own:
 
 ```bash
 python3 -m tr8s.mcp_server       # JSON-RPC 2.0 on stdio

@@ -174,6 +174,15 @@ class DemoTransport:
     def firmware(self) -> dict:
         return {"version": "demo", "revision": "0000"}
 
+    def firmware_retry(self, attempts: int = 3) -> dict:
+        """
+        The real transport retries a garbled version reply. Nothing in memory
+        can garble, but `Device.info` asks for this method by name, so the
+        demo must answer it the same way or the offline studio fails to
+        connect.
+        """
+        return self.firmware()
+
     def note(self, note, velocity=110, channel=9, length=0.0):
         pass
 

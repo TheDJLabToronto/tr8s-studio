@@ -17,8 +17,11 @@ classifiers = [
 dependencies = []
 
 [project.optional-dependencies]
+deepseek = ["openai>=1.40"]
 chat = ["anthropic>=0.40"]
 dev = ["pytest>=7"]
+# CoreMIDI and CoreAudio capture are only needed on macOS; Linux uses ALSA.
+macos = ["python-rtmidi>=1.5", "sounddevice>=0.5", "numpy>=1.26"]
 
 [project.scripts]
 tr8s = "tr8s.cli:main"

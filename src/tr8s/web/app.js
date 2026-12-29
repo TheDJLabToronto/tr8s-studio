@@ -986,7 +986,7 @@ function chatEvent(ev) {
     if (working) { working.remove(); working = null; }
     if (streaming) { streaming.classList.remove("streaming"); streaming = null; }
     log("err", ev.message);
-    if (/not signed in|could not start|api key|401|authentication/i.test(ev.message || "")) openConnect(true);
+    if (/not signed in|could not start|api key|deepseek|401|authentication/i.test(ev.message || "")) openConnect(true);
   } else if (ev.type === "done") {
     if (working) { working.remove(); working = null; }
     if (streaming) { streaming.classList.remove("streaming"); streaming = null; }
@@ -1008,36 +1008,31 @@ state.ai = null;
 function renderAI(c) {
   state.ai = c;
   const chip = $("ai-chip");
-  const auth = c.auth || {};
-  const signedIn = !!auth.loggedIn;
-  const mode = c.auth_mode || "claude";
-  const usingKey = mode === "apikey" && c.has_key;
   chip.classList.toggle("on", !!c.available);
-  chip.classList.toggle("bad", !c.available && !!(c.reason && c.sdk === false));
+  chip.classList.toggle("bad", !c.available && !!c.reason);
   chip.classList.toggle("busy", !!c.busy);
-  const model = (c.model || "opus").toUpperCase();
-  if (c.available && c.backend === "claude-code") {
-    const who = usingKey ? "API KEY" : (auth.subscriptionType || "claude").toUpperCase();
+  const model = c.model || "deepseek-flash";
+  if (c.available) {
     chip.querySelector("i").textContent = "●";
-    chip.querySelector("b").textContent = `CLAUDE · ${who} · ${model}`;
-    chip.title = (usingKey ? `key ${c.key_hint || ""}` : (auth.email || "signed in"))
-      + " — click to change";
-  } else if (c.available) {
-    chip.querySelector("i").textContent = "●";
-    chip.querySelector("b").textContent = "CLAUDE · API";
-    chip.title = "the Claude API, with a key from the environment";
+    chip.querySelector("b").textContent = `DEEPSEEK · ${model.toUpperCase()}`;
+    chip.title = `DeepSeek (${model}) with key ${c.key_hint || "from environment"} — click to change`;
   } else {
     chip.querySelector("i").textContent = "○";
     chip.querySelector("b").textContent = "NO ASSISTANT";
-    chip.title = (c.reason || "nothing connected") + " — click to connect";
+    chip.title = (c.reason || "no DeepSeek key") + " — click to connect";
   }
-  $("ai-model").hidden = !(c.available && c.backend === "claude-code");
-  $("ai-model").value = c.model || "opus";
+  const sel = $("ai-model");
+  const models = (c.models && c.models.length)
+    ? c.models : ["deepseek-flash", "deepseek-v4-pro"];
+  sel.innerHTML = models.map((m) =>
+    `<option value="${escapeHtml(m)}">${escapeHtml(m.toUpperCase())}</option>`).join("");
+  if (models.includes(c.model)) sel.value = c.model;
+  sel.hidden = !c.available;
   $("ai-new").hidden = !c.available;
   $("send").disabled = !c.available || !!c.busy;
   $("stop").hidden = !c.busy;
   $("msg").placeholder = c.available
-    ? "ask for a pattern, a kit, a melody…" : "connect an assistant to chat";
+    ? "ask for a pattern, a kit, a melody…" : "connect DeepSeek to chat";
   if (!c.available && !state.connectDismissed) openConnect(true);
   renderProviders(c);
 }
@@ -1048,45 +1043,25 @@ function openConnect(open) {
 }
 
 function renderProviders(c) {
-  const auth = c.auth || {};
-  const mode = c.auth_mode || "claude";
-  const cb = $("claude-body");
-  $("prov-claude").classList.toggle("on", mode === "claude" && !!auth.loggedIn);
-  $("prov-key").classList.toggle("on", mode === "apikey" && !!c.has_key);
-  if (c.sdk === false) {
-    cb.innerHTML = `<div class="dim">${escapeHtml(c.reason || "Claude Code is not installed")}</div>`;
-  } else if (c.login_in_progress) {
-    cb.innerHTML = `<div class="row"><span class="working">signing in — finish it in your browser</span>
-        <button type="button" id="login-cancel">CANCEL</button></div>
-      <div class="login-lines" id="login-lines">${c.login_url
-        ? `no browser? open <a href="${escapeHtml(c.login_url)}" target="_blank" rel="noopener">${escapeHtml(c.login_url)}</a>` : ""}</div>`;
-    $("login-cancel").addEventListener("click", () => api("/api/auth/cancel", {}).then(renderAI));
-  } else if (auth.loggedIn) {
-    cb.innerHTML = `<div class="row"><span class="who">${escapeHtml(auth.email || "signed in")}</span>
-        <span class="sub">${escapeHtml((auth.subscriptionType || "claude").toUpperCase())}</span>
-        ${mode !== "claude" ? '<button type="button" id="use-claude">USE THIS</button>' : '<span class="dim">in use</span>'}
-        <button type="button" id="signout">SIGN OUT</button></div>`;
-    const u = $("use-claude");
-    if (u) u.addEventListener("click", () => api("/api/auth/mode", { mode: "claude" }).then(renderAI));
-    $("signout").addEventListener("click", () => api("/api/auth/logout", {}).then(renderAI));
-  } else {
-    cb.innerHTML = `<div class="row"><button type="button" id="signin">SIGN IN WITH CLAUDE</button>
-        <span class="dim">opens your browser; sign in with the account that has your subscription</span></div>
-        <div class="login-lines" id="login-lines"></div>`;
-    $("signin").addEventListener("click", async () => {
-      try { renderAI(await api("/api/auth/login", {})); }
-      catch (e) { log("err", e.message); }
-    });
+  const prov = $("prov-deepseek");
+  if (prov) prov.classList.toggle("on", !!c.available);
+  const st = $("ds-status");
+  if (st) {
+    st.className = "dim";
+    st.textContent = c.available
+      ? `connected — ${c.model || "deepseek-flash"} · ${c.thinking ? "thinking on" : "thinking off"}`
+      : (c.reason || "not connected");
   }
-  const km = $("key-msg");
+  const km = $("ds-key-msg");
+  if (!km) return;
   if (c.has_key) {
     km.className = "dim";
-    km.innerHTML = `key saved (${escapeHtml(c.key_hint || "…")}) ${mode === "apikey" ? "— in use" : ""}
-      ${mode !== "apikey" ? '<button type="button" id="use-key">USE THIS</button>' : ""}
-      <button type="button" id="key-remove">REMOVE</button>`;
-    const u = $("use-key");
-    if (u) u.addEventListener("click", () => api("/api/auth/mode", { mode: "apikey" }).then(renderAI));
-    $("key-remove").addEventListener("click", () => api("/api/auth/key", { key: "" }).then(renderAI));
+    km.innerHTML = `key saved (${escapeHtml(c.key_hint || "…")}) — in use
+      <button type="button" id="ds-key-remove">REMOVE</button>`;
+    $("ds-key-remove").addEventListener("click", async () => {
+      try { renderAI(await api("/api/assistant/deepseek/key", { key: "" })); }
+      catch (e) { log("err", e.message); }
+    });
   } else if (!km.dataset.live) {
     km.className = "dim"; km.textContent = "";
   }
@@ -1106,23 +1081,30 @@ $("ai-new").addEventListener("click", async () => {
 $("stop").addEventListener("click", async () => {
   try { await api("/api/chat/stop", {}); log("sys", "stopping…"); } catch (err) { log("err", err.message); }
 });
-$("key-test").addEventListener("click", async () => {
-  const km = $("key-msg"); km.dataset.live = "1";
+$("ds-key-test").addEventListener("click", async () => {
+  const km = $("ds-key-msg"); km.dataset.live = "1";
   km.className = "dim"; km.textContent = "testing…";
   try {
-    const r = await api("/api/auth/key/test", { key: $("key-in").value.trim() });
+    const r = await api("/api/assistant/deepseek/key/test",
+                        { key: $("ds-key-in").value.trim() });
     km.className = r.ok ? "ok" : "bad";
-    km.textContent = r.ok ? `works — ${r.model} answered in ${r.ms} ms` : `did not work: ${r.error}`;
+    km.textContent = r.ok
+      ? `works — ${r.model} answered in ${r.ms} ms`
+      : `did not work: ${r.error}`;
   } catch (e) { km.className = "bad"; km.textContent = e.message; }
 });
-$("key-save").addEventListener("click", async () => {
-  const km = $("key-msg"); km.dataset.live = "";
+$("ds-key-save").addEventListener("click", async () => {
+  const km = $("ds-key-msg"); km.dataset.live = "";
   try {
-    const c = await api("/api/auth/key", { key: $("key-in").value.trim() });
+    const c = await api("/api/assistant/deepseek/key",
+                        { key: $("ds-key-in").value.trim() });
     if (c.error) { km.className = "bad"; km.textContent = c.error; km.dataset.live = "1"; return; }
-    $("key-in").value = "";
+    $("ds-key-in").value = "";
     renderAI(c);
-    if (c.available) { openConnect(false); log("sys", "connected with your API key"); }
+    if (c.available) {
+      openConnect(false);
+      log("sys", `connected to DeepSeek (${c.model})`);
+    }
   } catch (e) { km.className = "bad"; km.textContent = e.message; km.dataset.live = "1"; }
 });
 
@@ -1156,7 +1138,7 @@ $("composer").addEventListener("submit", async (e) => {
   turnTools = 0; turnStart = Date.now(); turnSaid = false;
   try {
     const r = await api("/api/chat", { message: text });
-    if (r.error) { log("err", r.error); if (/no assistant|not signed in|no API key/i.test(r.error)) openConnect(true); }
+    if (r.error) { log("err", r.error); if (/no assistant|api key|deepseek|not signed in/i.test(r.error)) openConnect(true); }
     else if (r.reply && !turnSaid) log("bot", r.reply);   // the stream missed it
   } catch (err) {
     log("err", err.message);
@@ -1730,6 +1712,7 @@ function applyState(s) {
 }
 
 function applyTransport(t) {
+  state.transport = t;
   state.live = t.live || {};
   const was = state.playing;
   state.playing = !!t.playing;
@@ -1739,13 +1722,21 @@ function applyTransport(t) {
   }
   paintLive();
   state.step = typeof t.step === "number" ? t.step : -1;
-  $("r-bpm").textContent = t.bpm ? t.bpm.toFixed(1) : "—";
+  renderBpm();
   $("r-pos").textContent = t.playing
     ? `${(t.bar ?? 0) + 1}.${(t.step ?? 0) + 1}` : "—";
   const run = $("r-run");
   run.className = "readout " + (t.playing ? "on" : "");
   run.querySelector("b").textContent = t.playing ? "PLAY" : "STOP";
   if (state.view === "grid") paintPlayhead(); else paintPanelLive();
+}
+
+function renderBpm() {
+  const t = state.transport || {};
+  $("r-bpm").textContent = t.bpm
+    ? t.bpm.toFixed(1)
+    : (state.pattern && state.pattern.tempo
+       ? Number(state.pattern.tempo).toFixed(1) : "—");
 }
 
 function connect() {
@@ -1823,6 +1814,7 @@ function connect() {
         state.selected = ev.changed[ev.changed.length - 1];
       }
       renderMeta(); renderVariations(); renderKit();
+      renderBpm();
       renderHistory(ev.history);
       if (state.view === "grid") renderGrid(); else renderPanel();
       if (ev.from_machine) {

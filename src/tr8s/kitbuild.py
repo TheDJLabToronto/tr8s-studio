@@ -144,6 +144,12 @@ def _window_score(value, window) -> float:
     return max(0.0, 1.0 - dist / (span * 1.5))
 
 
+# The capture chain is not gain-calibrated across machines: this Mac's
+# 96 kHz CoreAudio path peaks around 0.01 for a healthy tone. The old 0.02
+# floor rejected every measured tone here, which silently emptied LT/MT.
+SILENT_PEAK = 0.002
+
+
 def score(tone, target: Target, taken_centroids=()) -> float:
     if target.type_ is not None and tone.type != target.type_:
         return -1
@@ -151,7 +157,7 @@ def score(tone, target: Target, taken_centroids=()) -> float:
         return -1
     if tone.cat not in target.cats:
         return -1
-    if tone.peak is not None and tone.peak < 0.02:
+    if tone.peak is not None and tone.peak < SILENT_PEAK:
         return -1                       # effectively silent, whatever it is
 
     s = 2.0 * _window_score(tone.centroid, target.centroid)

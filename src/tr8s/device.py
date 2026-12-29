@@ -25,7 +25,8 @@ from . import config
 from .kit import Kit
 from .pattern import Pattern
 from .tones import CATEGORIES, Catalog, Tone
-from .transport import BLOB_SIZES, MAX_SLOT, Transport, TransportError
+from .transport import (BLOB_SIZES, MAX_SLOT, TransportError,
+                        make_transport)
 
 
 class DeviceError(RuntimeError):
@@ -48,8 +49,8 @@ class Device:
                  transport=None):
         # `transport` is injectable so the layers above can be tested against a
         # fake that replays captured blobs, with no hardware attached.
-        self.transport = transport or Transport(path=port,
-                                                device_id=device_id or 0x10)
+        self.transport = transport or make_transport(port=port,
+                                                     device_id=device_id)
         self._catalog: Catalog | None = None
         self._tone_cache: dict[int, Tone | None] = {}
         # last known bytes per (kind, slot). Undo snapshots read from here

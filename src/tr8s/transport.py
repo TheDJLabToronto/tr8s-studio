@@ -140,6 +140,7 @@ class Transport:
     fd: int | None = None
     on_realtime: object = None      # callable(bytes) for clock/start/stop
     on_channel: object = None       # callable(bytes) for channel voice messages
+    on_sysex: object = None         # callable(bytes) for each complete SysEx
     _in_sysex: bool = False
     _buf: bytearray = field(default_factory=bytearray, repr=False)
     _lock: object = field(default_factory=threading.Lock, repr=False)
@@ -192,42 +193,63 @@ class Transport:
                 break
             if not chunk:
                 continue
-            # Deliver realtime and channel bytes IN ARRIVAL ORDER. An earlier
-            # version sorted each chunk into a clock pile and a note pile and
-            # handed over the clocks first: every note in a 4 KB read was then
-            # stamped with the step after the chunk's LAST clock, not the clock
-            # it arrived beside. At 174 BPM a chunk spans several steps, so the
-            # live picture smeared by up to a beat. Order is the whole point.
-            sysex = bytearray()
-            events = []              # (is_realtime, bytes) in order, coalesced
-            for b in chunk:
-                if b >= 0xF8:
-                    if events and events[-1][0]:
-                        events[-1][1].append(b)
-                    else:
-                        events.append((True, bytearray([b])))
-                    continue
-                if b == 0xF0:
-                    self._in_sysex = True
-                if self._in_sysex:
-                    sysex.append(b)
-                    if b == 0xF7:
-                        self._in_sysex = False
+            self._ingest(chunk)
+
+    def _ingest(self, chunk: bytes):
+        """
+        Split one received chunk into SysEx and ordered realtime/channel events.
+
+        Shared by both backends: ALSA hands over arbitrary byte chunks, CoreMIDI
+        hands over whole messages, and both must reach the layers above in the
+        order they arrived.
+        """
+        # Deliver realtime and channel bytes IN ARRIVAL ORDER. An earlier
+        # version sorted each chunk into a clock pile and a note pile and
+        # handed over the clocks first: every note in a 4 KB read was then
+        # stamped with the step after the chunk's LAST clock, not the clock
+        # it arrived beside. At 174 BPM a chunk spans several steps, so the
+        # live picture smeared by up to a beat. Order is the whole point.
+        sysex = bytearray()
+        complete: list[bytes] = []
+        events = []              # (is_realtime, bytes) in order, coalesced
+        for b in chunk:
+            if b >= 0xF8:
+                if events and events[-1][0]:
+                    events[-1][1].append(b)
                 else:
-                    if events and not events[-1][0]:
-                        events[-1][1].append(b)
-                    else:
-                        events.append((False, bytearray([b])))
-            if sysex:
-                with self._lock:
-                    self._buf += sysex
-            for is_rt, payload in events:
-                cb = self.on_realtime if is_rt else self.on_channel
-                if payload and cb:
-                    try:
-                        cb(bytes(payload))
-                    except Exception:
-                        pass      # a broken listener must not kill the reader
+                    events.append((True, bytearray([b])))
+                continue
+            if b == 0xF0:
+                self._in_sysex = True
+            if self._in_sysex:
+                sysex.append(b)
+                if b == 0xF7:
+                    self._in_sysex = False
+                    start = sysex.rfind(0xF0)
+                    if start >= 0:
+                        complete.append(bytes(sysex[start:]))
+            else:
+                if events and not events[-1][0]:
+                    events[-1][1].append(b)
+                else:
+                    events.append((False, bytearray([b])))
+        if sysex:
+            with self._lock:
+                self._buf += sysex
+        for msg in complete:
+            cb = self.on_sysex
+            if cb:
+                try:
+                    cb(msg)
+                except Exception:
+                    pass          # a listener must not kill the reader
+        for is_rt, payload in events:
+            cb = self.on_realtime if is_rt else self.on_channel
+            if payload and cb:
+                try:
+                    cb(bytes(payload))
+                except Exception:
+                    pass      # a broken listener must not kill the reader
 
     def close(self):
         self._stop.set()
@@ -531,3 +553,28 @@ class Transport:
             self.send(bytes([0x90 | channel, note, velocity]))
             time.sleep(length)
             self.send(bytes([0x80 | channel, note, 0]))
+
+
+def make_transport(port: str | None = None, device_id: int | None = None):
+    """
+    Open the right MIDI backend for this platform.
+
+    Linux uses the ALSA rawmidi node this package was written against. macOS has
+    no /dev/snd, so it goes through CoreMIDI (python-rtmidi). TR8S_BACKEND=alsa
+    or coremidi forces one, which is how the CoreMIDI path can be exercised on a
+    machine that also has ALSA.
+    """
+    import sys
+
+    backend = os.environ.get("TR8S_BACKEND", "").strip().lower()
+    if not backend:
+        backend = "coremidi" if sys.platform == "darwin" else "alsa"
+    did = device_id or DEFAULT_DEVICE_ID
+    if backend == "coremidi":
+        from .coremidi import CoreMidiTransport
+        return CoreMidiTransport(port=port, device_id=did)
+    if backend != "alsa":
+        raise TransportError(
+            f"unknown TR8S_BACKEND {backend!r}; use 'alsa' or 'coremidi'")
+    return Transport(path=port, device_id=did)
+

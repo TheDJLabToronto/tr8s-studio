@@ -21,8 +21,11 @@ from __future__ import annotations
 
 import array
 import math
+import os
 import struct
 import subprocess
+import sys
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -40,29 +43,109 @@ class AudioError(RuntimeError):
 
 # ------------------------------------------------------------------- capture
 
+def _sd_device(device=None, channels: int = 2):
+    """The TR-8S input, found through PortAudio/CoreAudio."""
+    import sounddevice as sd
+    if device is not None:
+        return device
+    env = os.environ.get("TR8S_AUDIO_DEVICE")
+    if env:
+        try:
+            return int(env)
+        except ValueError:
+            return env
+    for i, d in enumerate(sd.query_devices()):
+        if "TR-8S" in d["name"].upper() \
+                and d["max_input_channels"] >= channels:
+            return i
+    raise AudioError(
+        "could not find the TR-8S input in PortAudio; is it connected and "
+        "is the Roland USB driver installed?")
+
+
+def _write_float_wav(path: Path, data: bytes, channels: int, rate: int):
+    """WAV with IEEE-float samples (format tag 3)."""
+    data = bytes(data)
+    header = (b"RIFF" + struct.pack("<I", 36 + len(data)) + b"WAVE" +
+              b"fmt " + struct.pack("<IHHIIHH", 16, 3, channels, rate,
+                                    rate * channels * 4, channels * 4, 32) +
+              b"data" + struct.pack("<I", len(data)))
+    Path(path).write_bytes(header + data)
+
+
+def _capture_sounddevice(seconds: float, out: Path, channels: int,
+                         device=None) -> int:
+    import sounddevice as sd
+    dev = _sd_device(device, channels)
+    frames = int(max(0.1, seconds) * RATE)
+    need = frames * channels * 4
+    buf = bytearray()
+    with sd.RawInputStream(samplerate=RATE, blocksize=0, device=dev,
+                           channels=channels, dtype="float32") as stream:
+        while len(buf) < need:
+            want = min(4096, max(1, (need - len(buf)) // (channels * 4)))
+            data, _overflowed = stream.read(want)
+            buf += bytes(data)
+    _write_float_wav(out, bytes(buf[:need]), channels, RATE)
+    return RATE
+
+
+class _Capture:
+    """The waitable handle record_async returns on macOS."""
+
+    def __init__(self):
+        self._thread = None
+        self.error = None
+
+    def wait(self):
+        if self._thread is not None:
+            self._thread.join()
+        if self.error:
+            raise AudioError(self.error)
+        return 0
+
+
+def _linux_cmd(seconds: float, channels: int, device: str | None,
+               out: Path) -> list[str]:
+    dev = device or config.find_audio_device()
+    return ["arecord", "-D", dev, "-f", FORMAT, "-c", str(channels),
+            "-r", str(RATE), "-d", str(max(1, int(round(seconds)))),
+            str(out)]
+
+
 def record(seconds: float, path: str | Path | None = None,
            channels: int = 2, device: str | None = None) -> Path:
     """Record the TR-8S's output. Blocks until done."""
     out = Path(path) if path else config.subdir("recordings") / "capture.wav"
-    dev = device or config.find_audio_device()
-    proc = subprocess.run(
-        ["arecord", "-D", dev, "-f", FORMAT, "-c", str(channels),
-         "-r", str(RATE), "-d", str(max(1, int(round(seconds)))), str(out)],
-        capture_output=True, text=True)
+    if sys.platform == "darwin":
+        _capture_sounddevice(seconds, out, channels, device)
+        return out
+    proc = subprocess.run(_linux_cmd(seconds, channels, device, out),
+                          capture_output=True, text=True)
     if proc.returncode != 0:
-        raise AudioError(f"arecord failed: {proc.stderr.strip()}")
+        raise AudioError(f"capture failed: {proc.stderr.strip()}")
     return out
 
 
 def record_async(seconds: float, path: str | Path | None = None,
                  channels: int = 2, device: str | None = None):
-    """Start a recording and return (process, path) so triggers can run during it."""
+    """Start a recording and return (handle, path) so triggers can run during it."""
     out = Path(path) if path else config.subdir("recordings") / "capture.wav"
-    dev = device or config.find_audio_device()
-    proc = subprocess.Popen(
-        ["arecord", "-D", dev, "-f", FORMAT, "-c", str(channels),
-         "-r", str(RATE), "-d", str(max(1, int(round(seconds)))), str(out)],
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if sys.platform == "darwin":
+        cap = _Capture()
+
+        def run():
+            try:
+                _capture_sounddevice(seconds, out, channels, device)
+            except Exception as e:
+                cap.error = f"{type(e).__name__}: {e}"
+        cap._thread = threading.Thread(target=run, daemon=True,
+                                       name="tr8s-capture")
+        cap._thread.start()
+        return cap, out
+    proc = subprocess.Popen(_linux_cmd(seconds, channels, device, out),
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL)
     return proc, out
 
 
@@ -88,22 +171,51 @@ def read_wav(path: str | Path) -> tuple[int, int, array.array]:
     return fmt[1], fmt[2], a
 
 
-def mono(samples: array.array, channels: int, decimate: int = 1) -> list[float]:
-    """Interleaved frames -> a mono list, optionally decimated in one pass."""
+def mono(samples: array.array, channels: int, decimate: int = 1,
+         channel: int | None = None) -> list[float]:
+    """Interleaved frames -> a mono list, optionally decimated in one pass.
+
+    `channel` selects one wire channel (USB Audio = INDIV keeps a whole
+    instrument on its own channel); without it they are averaged, which is the
+    stereo mix the Linux path records.
+    """
     n = len(samples) // channels
     out: list[float] = []
     acc, cnt = 0.0, 0
+    take = channel if channel is not None and 0 <= channel < channels else None
     for f in range(n):
         base = f * channels
-        s = 0.0
-        for c in range(channels):
-            s += samples[base + c]
-        acc += s / channels
+        if take is not None:
+            s = samples[base + take]
+        else:
+            total = 0.0
+            for c in range(channels):
+                total += samples[base + c]
+            s = total / channels
+        acc += s
         cnt += 1
         if cnt == decimate:
             out.append(acc / decimate)
             acc, cnt = 0.0, 0
     return out
+
+
+def loudest_channel(samples: array.array, channels: int, start: int = 0,
+                    count: int | None = None, stride: int = 16) -> tuple[int, float]:
+    """(channel, energy) with the most signal in a window -- which channel the
+    probe instrument landed on, when USB Audio is in INDIV mode."""
+    frames = len(samples) // channels
+    start = max(0, min(int(start), frames))
+    end = frames if count is None else min(frames, start + int(count))
+    best, best_e = 0, -1.0
+    for c in range(channels):
+        e = 0.0
+        for f in range(start, end, max(1, stride)):
+            v = samples[f * channels + c]
+            e += v * v
+        if e > best_e:
+            best, best_e = c, e
+    return best, best_e
 
 
 # ------------------------------------------------------------------ analysis
